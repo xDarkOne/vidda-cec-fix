@@ -4,9 +4,12 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.os.IBinder;
 import android.os.PowerManager;
 
@@ -25,12 +28,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class CecFixService extends Service {
-    public static final String VERSION = "2.2";
+    public static final String VERSION = "2.3";
 
     public static final String ACTION_START = "dev.vidda.cecfix.ACTION_START";
     public static final String ACTION_STATUS = "dev.vidda.cecfix.ACTION_STATUS";
     public static final String ACTION_FIX_NOW = "dev.vidda.cecfix.ACTION_FIX_NOW";
     public static final String ACTION_CYCLE_SOUNDBAR = "dev.vidda.cecfix.ACTION_CYCLE_SOUNDBAR";
+    public static final String ACTION_WAKE_SOUNDBAR = "dev.vidda.cecfix.ACTION_WAKE_SOUNDBAR";
     public static final String ACTION_INVOKE = "dev.vidda.cecfix.ACTION_INVOKE";
     public static final String ACTION_AUDIO_CMD = "dev.vidda.cecfix.ACTION_AUDIO_CMD";
     public static final String ACTION_CONFIG = "dev.vidda.cecfix.ACTION_CONFIG";
@@ -39,6 +43,7 @@ public class CecFixService extends Service {
     public static final String PREFS_NAME = "cecfix_prefs";
     public static final String KEY_ENABLED = "enabled";
     public static final String KEY_COLD_BOOT_CYCLE = "cold_boot_cycle";
+    public static final String KEY_WAKE_NUDGE = "wake_nudge";
     public static final String KEY_PRE_DELAY_MS = "pre_delay_ms";
     public static final String KEY_TOGGLE_OFF_MS = "toggle_off_ms";
     public static final String KEY_SOUNDBAR_STANDBY_MS = "soundbar_standby_ms";
@@ -53,18 +58,36 @@ public class CecFixService extends Service {
     private static final int COOLDOWN_AFTER_FIX_MS = 12000;
     private static final int COLD_BOOT_MAX_UPTIME_SEC = 180;
     private static final int COLD_BOOT_SETTLE_MS = 3000;
+    private static final int STR_WAKE_CHECK_DELAY_MS = 16000;
+    private static final long FALLBACK_RETRY_MIN_INTERVAL_MS = 120000L;
+    private static final int AUDIO_OUT_ARC = 2;
 
     private HisenseTvBridge tvBridge;
     private ExecutorService worker;
     private Thread monitorThread;
     private volatile boolean running = false;
     private volatile boolean fixInProgress = false;
+    private volatile long lastFixCompletedAtMs = 0L;
+    private volatile long lastFallbackCycleAtMs = 0L;
+    private volatile long lastWakeCheckScheduledAtMs = 0L;
+
+    private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent != null && Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
+                log("SCREEN_ON received -> scheduling sleeping-soundbar check in "
+                        + STR_WAKE_CHECK_DELAY_MS + "ms");
+                scheduleWakeNudgeCheck("screen_on");
+            }
+        }
+    };
 
     @Override
     public void onCreate() {
         super.onCreate();
         tvBridge = new HisenseTvBridge(this);
         worker = Executors.newSingleThreadExecutor();
+        registerReceiver(screenReceiver, new IntentFilter(Intent.ACTION_SCREEN_ON));
         startAsForeground();
         startStormMonitor();
         log("Service v" + VERSION + " created in :daemon (MI_CEC storm monitor active)");
@@ -124,17 +147,29 @@ public class CecFixService extends Service {
         }
     }
 
-    private void maybeRunColdBootRecovery() {
+    private boolean isRecentlyUpdated() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return (System.currentTimeMillis() - pi.lastUpdateTime) < 60000L;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * Returns true if cold-boot soundbar cycle was executed.
+     */
+    private boolean maybeRunColdBootRecovery() {
         String bootId = readBootId();
         long uptimeSec = readUptimeSeconds();
         if (bootId.isEmpty()) {
             log("Cold boot check skipped: boot_id unavailable");
-            return;
+            return false;
         }
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         String lastBootId = prefs.getString(KEY_LAST_BOOT_ID, "");
         if (bootId.equals(lastBootId)) {
-            return;
+            return false;
         }
         // Record immediately so we never repeat cold-boot recovery on service restart
         prefs.edit().putString(KEY_LAST_BOOT_ID, bootId).commit();
@@ -142,16 +177,16 @@ public class CecFixService extends Service {
         if (uptimeSec < 0 || uptimeSec >= COLD_BOOT_MAX_UPTIME_SEC) {
             log("New boot_id recorded (" + bootId.substring(0, Math.min(8, bootId.length()))
                     + ", uptime=" + uptimeSec + "s >= " + COLD_BOOT_MAX_UPTIME_SEC + "s) — not a fresh cold boot");
-            return;
+            return false;
         }
         if (!prefs.getBoolean(KEY_ENABLED, true) || !prefs.getBoolean(KEY_COLD_BOOT_CYCLE, true)) {
             log("Cold boot detected (uptime=" + uptimeSec + "s) but cold-boot soundbar cycle is disabled");
-            return;
+            return false;
         }
         if (!MikCecNative.isAvailable()) {
             log("Cold boot detected (uptime=" + uptimeSec + "s) but libmikcec unavailable: "
                     + MikCecNative.getLoadError());
-            return;
+            return false;
         }
 
         log("COLD BOOT DETECTED (uptime=" + uptimeSec + "s, boot="
@@ -171,20 +206,76 @@ public class CecFixService extends Service {
             }
             if (mask < 0 || (mask & HisenseTvBridge.CEC_INDEX_MASTER) == 0) {
                 log("Cold boot recovery skipped: Master HDMI CEC OFF or unreadable (mask=" + mask + ")");
-                return;
+                return false;
             }
             int pollStatus = MikCecNative.poll(MikCecNative.LA_AUDIO_SYSTEM);
             if (!MikCecNative.isDeviceAck(pollStatus)) {
                 log("Cold boot recovery skipped: Audio System LA 5 not responding (poll="
                         + MikCecNative.formatStatus(pollStatus) + ")");
-                return;
+                return false;
             }
             powerCycleSoundbar("cold_boot", false);
+            return true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
             log("Cold boot recovery error: " + t);
         }
+        return false;
+    }
+
+    private void scheduleWakeNudgeCheck(final String trigger) {
+        final long startMs = System.currentTimeMillis();
+        // Debounce back-to-back resume + screen_on events within 5s
+        if (startMs - lastWakeCheckScheduledAtMs < 5000L) {
+            return;
+        }
+        lastWakeCheckScheduledAtMs = startMs;
+        final long irqAtStart = HisenseTvBridge.readMiCecIrqCount();
+        new Thread(() -> {
+            try {
+                Thread.sleep(STR_WAKE_CHECK_DELAY_MS);
+                if (!running) return;
+                SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                if (!prefs.getBoolean(KEY_ENABLED, true) || !prefs.getBoolean(KEY_WAKE_NUDGE, true)) {
+                    return;
+                }
+                if (!MikCecNative.isAvailable()) {
+                    return;
+                }
+                if (fixInProgress || lastFixCompletedAtMs >= startMs) {
+                    return;
+                }
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null && !pm.isInteractive()) {
+                    return;
+                }
+                int mask = tvBridge.getCecEnableBitmask();
+                if (mask < 0 || (mask & HisenseTvBridge.CEC_INDEX_MASTER) == 0) {
+                    return;
+                }
+                int pollStatus = MikCecNative.poll(MikCecNative.LA_AUDIO_SYSTEM);
+                if (!MikCecNative.isDeviceAck(pollStatus)) {
+                    return;
+                }
+                long irqNow = HisenseTvBridge.readMiCecIrqCount();
+                long irqDelta = (irqAtStart >= 0 && irqNow >= 0) ? (irqNow - irqAtStart) : -1;
+                int outDev = tvBridge.getAudioOutputDevice();
+                boolean notOnArc = (outDev >= 0 && outDev != AUDIO_OUT_ARC);
+                boolean zeroCecActivity = (irqDelta == 0);
+                if (!notOnArc && !zeroCecActivity) {
+                    return;
+                }
+                log("STR_WAKE_NUDGE[" + trigger + "]: soundbar may be sleeping (outDev=" + outDev
+                        + ", miCecDelta=" + irqDelta + " over " + STR_WAKE_CHECK_DELAY_MS
+                        + "ms) -> sending discrete CEC Wake (no Standby)");
+                sendWakeAudioSystem("wake_nudge_" + trigger);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable t) {
+                log("STR_WAKE_NUDGE[" + trigger + "] error: " + t);
+            }
+        }, "StrWakeNudge").start();
     }
 
     private void startStormMonitor() {
@@ -200,8 +291,12 @@ public class CecFixService extends Service {
                 }
             }
             if (!running) return;
-            maybeRunColdBootRecovery();
+            boolean didColdBoot = maybeRunColdBootRecovery();
             if (!running) return;
+            if (!didColdBoot && !isRecentlyUpdated()) {
+                // On Hisense STR wake, :daemon is often recreated by AccessibilityManagerService
+                scheduleWakeNudgeCheck("service_resume");
+            }
             long prev = HisenseTvBridge.readMiCecIrqCount();
             log("Monitor started: initial miCecIrq=" + prev + " mikCec=" + MikCecNative.isAvailable());
             while (running) {
@@ -239,7 +334,14 @@ public class CecFixService extends Service {
                             int preDelay = prefs.getInt(KEY_PRE_DELAY_MS, DEFAULT_PRE_DELAY_MS);
                             log("MI_CEC STORM DETECTED (d1=" + d1 + "/s, d2=" + d2 + "/s, irq=" + now2
                                     + ") -> resetting CEC in " + preDelay + "ms");
-                            performCecFix("storm", preDelay);
+                            boolean needFallback = performCecFix("storm", preDelay, true);
+                            if (needFallback) {
+                                lastFallbackCycleAtMs = System.currentTimeMillis();
+                                log("FALLBACK: storm persisted after CEC reset -> power-cycling soundbar via CEC");
+                                powerCycleSoundbar("retry", false);
+                                prev = HisenseTvBridge.readMiCecIrqCount();
+                                continue;
+                            }
                             Thread.sleep(COOLDOWN_AFTER_FIX_MS);
                             prev = HisenseTvBridge.readMiCecIrqCount();
                             log("Monitor resumed after cooldown: irq=" + prev);
@@ -267,13 +369,15 @@ public class CecFixService extends Service {
             if (ACTION_STATUS.equals(action)) {
                 worker.execute(this::runStatusCheck);
             } else if (ACTION_FIX_NOW.equals(action)) {
-                worker.execute(() -> performCecFix("manual", 0));
+                worker.execute(() -> performCecFix("manual", 0, false));
             } else if (ACTION_CYCLE_SOUNDBAR.equals(action)) {
                 worker.execute(() -> {
                     SharedPreferences p = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
                     boolean autoOn = p.getBoolean(KEY_ENABLED, true);
                     powerCycleSoundbar("manual", !autoOn);
                 });
+            } else if (ACTION_WAKE_SOUNDBAR.equals(action)) {
+                worker.execute(() -> sendWakeAudioSystem("manual"));
             } else if (ACTION_INVOKE.equals(action)) {
                 final String key = intent.getStringExtra("key");
                 final String json = intent.getStringExtra("json");
@@ -300,6 +404,9 @@ public class CecFixService extends Service {
         if (intent.hasExtra(KEY_COLD_BOOT_CYCLE)) {
             ed.putBoolean(KEY_COLD_BOOT_CYCLE, intent.getBooleanExtra(KEY_COLD_BOOT_CYCLE, true));
         }
+        if (intent.hasExtra(KEY_WAKE_NUDGE)) {
+            ed.putBoolean(KEY_WAKE_NUDGE, intent.getBooleanExtra(KEY_WAKE_NUDGE, true));
+        }
         if (intent.hasExtra(KEY_PRE_DELAY_MS)) {
             ed.putInt(KEY_PRE_DELAY_MS, intent.getIntExtra(KEY_PRE_DELAY_MS, DEFAULT_PRE_DELAY_MS));
         }
@@ -312,6 +419,7 @@ public class CecFixService extends Service {
         ed.apply();
         log("Config updated: enabled=" + prefs.getBoolean(KEY_ENABLED, true)
                 + " coldBootCycle=" + prefs.getBoolean(KEY_COLD_BOOT_CYCLE, true)
+                + " wakeNudge=" + prefs.getBoolean(KEY_WAKE_NUDGE, true)
                 + " preDelayMs=" + prefs.getInt(KEY_PRE_DELAY_MS, DEFAULT_PRE_DELAY_MS)
                 + " toggleOffMs=" + prefs.getInt(KEY_TOGGLE_OFF_MS, DEFAULT_TOGGLE_OFF_MS)
                 + " standbyMs=" + prefs.getInt(KEY_SOUNDBAR_STANDBY_MS, DEFAULT_SOUNDBAR_STANDBY_MS));
@@ -357,10 +465,34 @@ public class CecFixService extends Service {
                     + " audio=[" + audioSt + "]"
                     + " enabled=" + prefs.getBoolean(KEY_ENABLED, true)
                     + " coldBootCycle=" + prefs.getBoolean(KEY_COLD_BOOT_CYCLE, true)
+                    + " wakeNudge=" + prefs.getBoolean(KEY_WAKE_NUDGE, true)
                     + " preDelayMs=" + prefs.getInt(KEY_PRE_DELAY_MS, DEFAULT_PRE_DELAY_MS)
                     + " offMs=" + prefs.getInt(KEY_TOGGLE_OFF_MS, DEFAULT_TOGGLE_OFF_MS));
         } catch (Throwable t) {
             log("STATUS ERROR: " + t);
+        }
+    }
+
+    private synchronized void sendWakeAudioSystem(String reason) {
+        if (!MikCecNative.isAvailable()) {
+            log("SOUNDBAR_WAKE[" + reason + "]: libmikcec unavailable: " + MikCecNative.getLoadError());
+            return;
+        }
+        try {
+            int stSam = MikCecNative.sendMsg(
+                    MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_SYSTEM_AUDIO_MODE_REQUEST, 0x00, 0x00);
+            Thread.sleep(200);
+            int stPwrOn = MikCecNative.sendMsg(
+                    MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_USER_CONTROL_PRESSED, MikCecNative.UI_POWER_ON_FUNCTION);
+            Thread.sleep(100);
+            int stRel = MikCecNative.sendMsg(
+                    MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_USER_CONTROL_RELEASED);
+            log("SOUNDBAR_WAKE[" + reason + "]: CEC Wake sent (sam="
+                    + MikCecNative.formatStatus(stSam)
+                    + ", pwrOn=" + MikCecNative.formatStatus(stPwrOn)
+                    + ", rel=" + MikCecNative.formatStatus(stRel) + ")");
+        } catch (Throwable t) {
+            log("SOUNDBAR_WAKE[" + reason + "] ERROR: " + t);
         }
     }
 
@@ -385,19 +517,8 @@ public class CecFixService extends Service {
                     + MikCecNative.formatStatus(stStandby) + ", sleeping " + standbyMs + "ms");
             Thread.sleep(standbyMs);
 
-            int stSam = MikCecNative.sendMsg(
-                    MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_SYSTEM_AUDIO_MODE_REQUEST, 0x00, 0x00);
-            Thread.sleep(200);
-            int stPwrOn = MikCecNative.sendMsg(
-                    MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_USER_CONTROL_PRESSED, MikCecNative.UI_POWER_ON_FUNCTION);
-            Thread.sleep(100);
-            int stRel = MikCecNative.sendMsg(
-                    MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_USER_CONTROL_RELEASED);
-            log("SOUNDBAR_CYCLE[" + reason + "]: CEC Wake sent (sam="
-                    + MikCecNative.formatStatus(stSam)
-                    + ", pwrOn=" + MikCecNative.formatStatus(stPwrOn)
-                    + ", rel=" + MikCecNative.formatStatus(stRel)
-                    + ") -> waiting for ARC handshake");
+            sendWakeAudioSystem(reason);
+            log("SOUNDBAR_CYCLE[" + reason + "]: waiting for ARC handshake");
         } catch (Throwable t) {
             log("SOUNDBAR_CYCLE[" + reason + "] ERROR: " + t);
         } finally {
@@ -410,11 +531,14 @@ public class CecFixService extends Service {
             }
         }
         if (forceCecResetAfter) {
-            performCecFix(reason + "_after_cycle", 3000);
+            performCecFix(reason + "_after_cycle", 3000, false);
         }
     }
 
-    private synchronized void performCecFix(String reason, int delayMs) {
+    /**
+     * Returns true if storm persisted after CEC reset and fallback soundbar power-cycle is recommended.
+     */
+    private synchronized boolean performCecFix(String reason, int delayMs, boolean allowRetry) {
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         PowerManager.WakeLock wl = null;
         if (pm != null) {
@@ -422,6 +546,7 @@ public class CecFixService extends Service {
             wl.acquire(30000L);
         }
         fixInProgress = true;
+        boolean needFallback = false;
         try {
             if (delayMs > 0) {
                 Thread.sleep(delayMs);
@@ -432,11 +557,11 @@ public class CecFixService extends Service {
             int mask = tvBridge.getCecEnableBitmask();
             if (mask < 0) {
                 log("FIX[" + reason + "]: failed to read CEC mask, aborting");
-                return;
+                return false;
             }
             if ((mask & HisenseTvBridge.CEC_INDEX_MASTER) == 0) {
                 log("FIX[" + reason + "]: Master HDMI CEC is OFF (mask=" + mask + "), skipping");
-                return;
+                return false;
             }
 
             log("FIX[" + reason + "]: resetting HDMI CEC (mask=" + mask + ") -> OFF");
@@ -454,7 +579,18 @@ public class CecFixService extends Service {
             long irqAfter2 = HisenseTvBridge.readMiCecIrqCount();
             long deltaAfter = (irqAfter1 >= 0 && irqAfter2 >= 0) ? (irqAfter2 - irqAfter1) : -1;
             String afterRaw = tvBridge.getCecEnableInfoRaw();
+            lastFixCompletedAtMs = System.currentTimeMillis();
             log("FIX[" + reason + "]: DONE! cecAfter=" + afterRaw + " irqDeltaAfter=" + deltaAfter);
+
+            if (allowRetry && deltaAfter >= 2
+                    && MikCecNative.isAvailable()
+                    && prefs.getBoolean(KEY_COLD_BOOT_CYCLE, true)
+                    && (System.currentTimeMillis() - lastFallbackCycleAtMs) >= FALLBACK_RETRY_MIN_INTERVAL_MS) {
+                int pollStatus = MikCecNative.poll(MikCecNative.LA_AUDIO_SYSTEM);
+                if (MikCecNative.isDeviceAck(pollStatus)) {
+                    needFallback = true;
+                }
+            }
         } catch (Throwable t) {
             log("FIX[" + reason + "] ERROR: " + t);
         } finally {
@@ -466,6 +602,7 @@ public class CecFixService extends Service {
                 }
             }
         }
+        return needFallback;
     }
 
     public static File getLogFile(Context context) {
@@ -508,6 +645,10 @@ public class CecFixService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        try {
+            unregisterReceiver(screenReceiver);
+        } catch (Throwable ignored) {
+        }
         if (monitorThread != null) {
             monitorThread.interrupt();
         }
@@ -526,6 +667,7 @@ public class CecFixService extends Service {
         writer.println("ViddaCecFix Service v" + VERSION + " Dump (process :daemon):");
         writer.println("  enabled=" + prefs.getBoolean(KEY_ENABLED, true)
                 + " coldBootCycle=" + prefs.getBoolean(KEY_COLD_BOOT_CYCLE, true)
+                + " wakeNudge=" + prefs.getBoolean(KEY_WAKE_NUDGE, true)
                 + " mikCecAvail=" + MikCecNative.isAvailable()
                 + " preDelayMs=" + prefs.getInt(KEY_PRE_DELAY_MS, DEFAULT_PRE_DELAY_MS)
                 + " toggleOffMs=" + prefs.getInt(KEY_TOGGLE_OFF_MS, DEFAULT_TOGGLE_OFF_MS)

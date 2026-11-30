@@ -180,6 +180,21 @@ public class HisenseTvBridge {
         return am.getClass().getMethod(method, boolean.class).invoke(am, arg);
     }
 
+    /**
+     * Returns Hisense AudioManager output device id (2 = HDMI ARC on MT9653), or -1 on error.
+     */
+    public int getAudioOutputDevice() {
+        try {
+            Object am = getJamdeoAudioManager();
+            Object outDev = am.getClass().getMethod("getAudioOutputDevice").invoke(am);
+            if (outDev instanceof Number) {
+                return ((Number) outDev).intValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
     public static long readMiCecIrqCount() {
         BufferedReader br = null;
         try {

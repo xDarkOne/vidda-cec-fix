@@ -54,6 +54,9 @@ flowchart LR
   - A tiny freestanding ARM64 JNI bridge (`libmikcec.so`, ~4 KB) talks directly to `/dev/mik!cec` (`MI_CEC_GetHandle`, `MI_CEC_SendTxPolling`, `MI_CEC_SendTxMsg`).
   - Cold reboots are distinguished from STR wakes with 100% accuracy via `/proc/sys/kernel/random/boot_id` + `/proc/uptime`.
   - On a genuine cold boot (once `sys.boot_completed == 1` and Audio System LA `5` responds to CEC poll), the daemon sends CEC `<Standby>` (`0x36`), waits 6 seconds, and wakes the soundbar via `<System Audio Mode Request>` (`0x70`) + `<User Control Pressed: Power On>` (`0x44 0x6D`) — opening a fresh ARC window that the `MI_CEC` storm monitor immediately catches and completes.
+- **Sleeping Soundbar Wake Nudge & Fallback Retry (v2.3+):**
+  - If the soundbar fails to wake after STR standby (no `MI_CEC` storm within 16s and either audio fell back off ARC or zero CEC activity occurred), the daemon sends a **discrete CEC Wake** (`0x70` + `0x44 0x6D` + `0x45`, never `Standby`) so a sleeping soundbar wakes and latches onto ARC without disturbing an already-working one.
+  - If a normal HDMI CEC reset fails to silence `MI_CEC` (`irqDeltaAfter >= 2`), the daemon automatically performs one rate-limited fallback soundbar power-cycle (`Standby` → 6s → `Wake`) to re-open a fresh ARC window.
 - **Zero false positives:** Only triggers when `/proc/interrupts` shows a sustained `MI_CEC` interrupt storm for 2 consecutive seconds (`≥ 3/s` then `≥ 2/s`). Normal volume presses or healthy wake-ups are ignored.
 - **Survives Hisense STR Standby & Cold Boot (no root!):**
   - On STR sleep, `HisensePowerManagerService.killApp()` force-stops third-party apps (setting `stopped=true` and stripping `AccessibilityService`), **only if** `PackageManager.getPackageInfo(processName, 0)` succeeds.

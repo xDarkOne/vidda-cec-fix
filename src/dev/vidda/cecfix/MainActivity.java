@@ -161,15 +161,17 @@ public class MainActivity extends Activity {
         SharedPreferences p = getSharedPreferences(CecFixService.PREFS_NAME, MODE_PRIVATE);
         boolean enabled = p.getBoolean(CecFixService.KEY_ENABLED, true);
         boolean coldBootCycle = p.getBoolean(CecFixService.KEY_COLD_BOOT_CYCLE, true);
+        boolean wakeNudge = p.getBoolean(CecFixService.KEY_WAKE_NUDGE, true);
         int preDelay = p.getInt(CecFixService.KEY_PRE_DELAY_MS, CecFixService.DEFAULT_PRE_DELAY_MS);
         int offMs = p.getInt(CecFixService.KEY_TOGGLE_OFF_MS, CecFixService.DEFAULT_TOGGLE_OFF_MS);
 
         btnToggleEnabled.setText("Auto-Fix: " + (enabled ? "ON" : "OFF"));
         btnToggleColdBoot.setText("Cold Boot Cycle: " + (coldBootCycle ? "ON" : "OFF"));
         statusView.setText("Auto-Fix: " + (enabled ? "ON" : "OFF")
-                + "  |  Cold-Boot Soundbar Cycle: " + (coldBootCycle ? "ON" : "OFF")
+                + "  |  Cold-Boot: " + (coldBootCycle ? "ON" : "OFF")
+                + "  |  STR Wake Nudge: " + (wakeNudge ? "ON" : "OFF")
                 + "  |  MI_CEC JNI: " + (MikCecNative.isAvailable() ? "OK" : "N/A")
-                + "  |  Pre-delay: " + preDelay + "ms, CEC OFF: " + offMs + "ms");
+                + "  |  Pre: " + preDelay + "ms, OFF: " + offMs + "ms");
 
         File f = CecFixService.getLogFile(this);
         if (!f.exists()) {
