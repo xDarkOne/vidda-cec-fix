@@ -25,6 +25,7 @@ public class MainActivity extends Activity {
     private TextView statusView;
     private TextView logView;
     private Button btnToggleEnabled;
+    private Button btnToggleColdBoot;
 
     private final BroadcastReceiver logReceiver = new BroadcastReceiver() {
         @Override
@@ -67,6 +68,10 @@ public class MainActivity extends Activity {
         btnFixNow.setOnClickListener(v -> sendServiceAction(CecFixService.ACTION_FIX_NOW));
         btnRow.addView(btnFixNow);
 
+        Button btnCycleSb = makeButton("Restart Soundbar");
+        btnCycleSb.setOnClickListener(v -> sendServiceAction(CecFixService.ACTION_CYCLE_SOUNDBAR));
+        btnRow.addView(btnCycleSb);
+
         btnToggleEnabled = makeButton("Auto-Fix: ON");
         btnToggleEnabled.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(CecFixService.PREFS_NAME, MODE_PRIVATE);
@@ -78,6 +83,18 @@ public class MainActivity extends Activity {
             refreshUi();
         });
         btnRow.addView(btnToggleEnabled);
+
+        btnToggleColdBoot = makeButton("Cold Boot Cycle: ON");
+        btnToggleColdBoot.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(CecFixService.PREFS_NAME, MODE_PRIVATE);
+            boolean next = !p.getBoolean(CecFixService.KEY_COLD_BOOT_CYCLE, true);
+            Intent i = new Intent(this, CecFixService.class);
+            i.setAction(CecFixService.ACTION_CONFIG);
+            i.putExtra(CecFixService.KEY_COLD_BOOT_CYCLE, next);
+            startForegroundService(i);
+            refreshUi();
+        });
+        btnRow.addView(btnToggleColdBoot);
 
         Button btnRefresh = makeButton("Check Status");
         btnRefresh.setOnClickListener(v -> sendServiceAction(CecFixService.ACTION_STATUS));
@@ -143,11 +160,15 @@ public class MainActivity extends Activity {
     private void refreshUi() {
         SharedPreferences p = getSharedPreferences(CecFixService.PREFS_NAME, MODE_PRIVATE);
         boolean enabled = p.getBoolean(CecFixService.KEY_ENABLED, true);
+        boolean coldBootCycle = p.getBoolean(CecFixService.KEY_COLD_BOOT_CYCLE, true);
         int preDelay = p.getInt(CecFixService.KEY_PRE_DELAY_MS, CecFixService.DEFAULT_PRE_DELAY_MS);
         int offMs = p.getInt(CecFixService.KEY_TOGGLE_OFF_MS, CecFixService.DEFAULT_TOGGLE_OFF_MS);
 
         btnToggleEnabled.setText("Auto-Fix: " + (enabled ? "ON" : "OFF"));
-        statusView.setText("Auto-Fix on MI_CEC storm: " + (enabled ? "ON" : "OFF")
+        btnToggleColdBoot.setText("Cold Boot Cycle: " + (coldBootCycle ? "ON" : "OFF"));
+        statusView.setText("Auto-Fix: " + (enabled ? "ON" : "OFF")
+                + "  |  Cold-Boot Soundbar Cycle: " + (coldBootCycle ? "ON" : "OFF")
+                + "  |  MI_CEC JNI: " + (MikCecNative.isAvailable() ? "OK" : "N/A")
                 + "  |  Pre-delay: " + preDelay + "ms, CEC OFF: " + offMs + "ms");
 
         File f = CecFixService.getLogFile(this);

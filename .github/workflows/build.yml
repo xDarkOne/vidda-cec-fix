@@ -20,6 +20,9 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Install clang & lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
       - name: Install Android SDK Platform 30 & Build-Tools 35
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-30" "build-tools;35.0.0" >/dev/null

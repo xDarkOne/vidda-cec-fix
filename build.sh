@@ -55,7 +55,7 @@ echo "Using platform: $(basename "$(dirname "$PLATFORM")")"
 
 BUILD="$DIR/build"
 rm -rf "$BUILD"
-mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/apk" "$BUILD/res"
+mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/apk" "$BUILD/res" "$BUILD/jni/lib/arm64-v8a"
 
 echo "1. Compiling resources..."
 "$BT/aapt2" compile --dir "$DIR/res" -o "$BUILD/res/compiled.zip"
@@ -68,18 +68,29 @@ echo "3. Converting to DEX..."
 "$BT/d8" --min-api 28 --lib "$PLATFORM" --output "$BUILD/dex" \
   "$BUILD"/classes/dev/vidda/cecfix/*.class
 
-echo "4. Linking manifest & resources with aapt2..."
+echo "4. Compiling native JNI bridge (libmikcec.so, arm64-v8a)..."
+if ! command -v clang >/dev/null 2>&1; then
+  echo "Error: clang is required to compile jni/mikcec.c" >&2
+  exit 1
+fi
+clang --target=aarch64-linux-android30 -shared -fPIC -O2 \
+  -fno-builtin -fno-stack-protector -nostdlib -fuse-ld=lld \
+  -Wl,-soname,libmikcec.so \
+  "$DIR/jni/mikcec.c" -o "$BUILD/jni/lib/arm64-v8a/libmikcec.so"
+
+echo "5. Linking manifest & resources with aapt2..."
 "$BT/aapt2" link \
   -I "$PLATFORM" \
   --manifest "$DIR/AndroidManifest.xml" \
   "$BUILD/res/compiled.zip" \
   -o "$BUILD/apk/unsigned.apk"
 
-echo "5. Adding classes.dex to APK..."
+echo "6. Packaging classes.dex & libmikcec.so into APK..."
 (cd "$BUILD/dex" && zip -q "$BUILD/apk/unsigned.apk" classes.dex)
+(cd "$BUILD/jni" && zip -0 -q "$BUILD/apk/unsigned.apk" lib/arm64-v8a/libmikcec.so)
 
-echo "6. Zipaligning..."
-"$BT/zipalign" -f 4 "$BUILD/apk/unsigned.apk" "$BUILD/apk/aligned.apk"
+echo "7. Zipaligning..."
+"$BT/zipalign" -p -f 4 "$BUILD/apk/unsigned.apk" "$BUILD/apk/aligned.apk"
 
 KEYSTORE="${KEYSTORE_PATH:-$DIR/debug.keystore}"
 if [ ! -f "$KEYSTORE" ]; then

@@ -4,7 +4,7 @@
 
 [![Build APK](https://github.com/xDarkOne/vidda-cec-fix/actions/workflows/build.yml/badge.svg)](https://github.com/xDarkOne/vidda-cec-fix/actions/workflows/build.yml)
 [![Platform](https://img.shields.io/badge/Android%20TV-API%2028%2B-3DDC84?logo=android&logoColor=white)](#compatibility)
-[![Size](https://img.shields.io/badge/APK-~25%20KB-blue)](#building)
+[![Size](https://img.shields.io/badge/APK-~45%20KB-blue)](#building)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **Language:** English | [Русский](README.ru.md)
@@ -34,6 +34,8 @@ Kernel and middleware diagnostics (`dmesg`, `/proc/interrupts`, `dumpsys`) revea
 
 ```mermaid
 flowchart LR
+    CB["Cold Reboot?<br/>(new /proc/sys/kernel/random/boot_id)"] -- "Yes" --> SB["/dev/mik!cec JNI → LA 5<br/>CEC Standby (6s) → Wake"]
+    SB --> A
     A["Projector wakes / Soundbar powers on"] --> B{"MI_CEC IRQ storm?<br/>/proc/interrupts ≥3/s → ≥2/s"}
     B -- "No (healthy)" --> C["Do nothing (zero audio blip)"]
     B -- "Yes (stuck handshake)" --> D["Wait 2s (golden window)"]
@@ -43,10 +45,15 @@ flowchart LR
     G --> H["MI_CEC resets (0 IRQ/s)<br/>ARC audio restored"]
 ```
 
-- **Zero external dependencies (~25 KB APK):** Built directly with JDK + Android SDK (`javac`, `d8`, `aapt2`, `apksigner`), no root required.
+- **Zero external dependencies (~45 KB APK):** Built directly with JDK + Android SDK + `clang`/`lld` (no Gradle, no Android NDK, no root required).
 - **Direct Hisense Binder IPC:** Binds to `com.jamdeo.tv.service/.SystemService` and invokes `ISystemRemoteService.invokeTvMethod` (transaction `0x40`) for `hsTVgetCecEnableInfo` and `hsTVsetCecEnableInfo` — the exact same call made by system `TvSettings`.
   - Respects user preference: if Master HDMI CEC (`bit 0`) is manually turned OFF, the service does nothing.
   - Preserves all 6 CEC sub-switches (`bitmask` intact).
+- **Automatic Cold-Boot Soundbar Recovery (v2.2+):**
+  - After a full cold reboot (~30–35s Android boot), soundbars like the HW-T650 have already closed their ~15s initial ARC handshake window.
+  - A tiny freestanding ARM64 JNI bridge (`libmikcec.so`, ~4 KB) talks directly to `/dev/mik!cec` (`MI_CEC_GetHandle`, `MI_CEC_SendTxPolling`, `MI_CEC_SendTxMsg`).
+  - Cold reboots are distinguished from STR wakes with 100% accuracy via `/proc/sys/kernel/random/boot_id` + `/proc/uptime`.
+  - On a genuine cold boot (once `sys.boot_completed == 1` and Audio System LA `5` responds to CEC poll), the daemon sends CEC `<Standby>` (`0x36`), waits 6 seconds, and wakes the soundbar via `<System Audio Mode Request>` (`0x70`) + `<User Control Pressed: Power On>` (`0x44 0x6D`) — opening a fresh ARC window that the `MI_CEC` storm monitor immediately catches and completes.
 - **Zero false positives:** Only triggers when `/proc/interrupts` shows a sustained `MI_CEC` interrupt storm for 2 consecutive seconds (`≥ 3/s` then `≥ 2/s`). Normal volume presses or healthy wake-ups are ignored.
 - **Survives Hisense STR Standby & Cold Boot (no root!):**
   - On STR sleep, `HisensePowerManagerService.killApp()` force-stops third-party apps (setting `stopped=true` and stripping `AccessibilityService`), **only if** `PackageManager.getPackageInfo(processName, 0)` succeeds.
@@ -92,13 +99,13 @@ adb -s <projector-ip>:5555 shell settings put secure accessibility_enabled 1
 
 ## Building Locally
 
-Requires **JDK 8+** and **Android SDK** (`build-tools` + `platforms/android-30`).
+Requires **JDK 8+**, **Android SDK** (`build-tools` + `platforms/android-30`), and **`clang` + `lld`** (no Android NDK required).
 
 ```bash
 ./build.sh
 ```
 
-`build.sh` auto-detects `ANDROID_HOME` / `ANDROID_SDK_ROOT` and `JAVA_HOME`, compiles and signs `vidda-cec-fix.apk` (~25 KB).
+`build.sh` auto-detects `ANDROID_HOME` / `ANDROID_SDK_ROOT` and `JAVA_HOME`, compiles Java + freestanding `libmikcec.so`, and signs `vidda-cec-fix.apk` (~45 KB).
 
 ---
 
@@ -106,8 +113,10 @@ Requires **JDK 8+** and **Android SDK** (`build-tools` + `platforms/android-30`)
 
 The app includes a lightweight D-pad-friendly TV interface (**Vidda CEC Fix**):
 - **Reset HDMI CEC Now** — manual one-click CEC OFF/ON reset.
+- **Restart Soundbar** — power-cycles the ARC soundbar via HDMI-CEC (`Standby` → 6s → `Wake`) and lets the storm monitor complete the ARC handshake.
 - **Auto-Fix: ON / OFF** — toggle automatic storm recovery.
-- **Check Status** — refresh live CEC bitmask, `MI_CEC` IRQ counter, and `AudioManager` state.
+- **Cold Boot Cycle: ON / OFF** — toggle automatic soundbar power-cycle after full cold reboots.
+- **Check Status** — refresh live CEC bitmask, `MI_CEC` IRQ counter, LA 5 CEC poll status, and `AudioManager` state.
 - Live rolling log viewer (useful on Hisense firmware where `logd` is disabled by default).
 
 ### ADB Diagnostics & Tuning
@@ -120,10 +129,15 @@ adb -s <projector-ip>:5555 shell dumpsys activity service dev.vidda.cecfix/.CecF
 adb -s <projector-ip>:5555 shell am start-foreground-service \
   -n dev.vidda.cecfix/.CecFixService -a dev.vidda.cecfix.ACTION_FIX_NOW
 
-# Tune timings on the fly (defaults: pre_delay_ms=2000, toggle_off_ms=4000)
+# Power-cycle the soundbar via HDMI-CEC + auto-recover ARC
+adb -s <projector-ip>:5555 shell am start-foreground-service \
+  -n dev.vidda.cecfix/.CecFixService -a dev.vidda.cecfix.ACTION_CYCLE_SOUNDBAR
+
+# Tune timings on the fly (defaults: pre_delay_ms=2000, toggle_off_ms=4000, soundbar_standby_ms=6000)
 adb -s <projector-ip>:5555 shell am start-foreground-service \
   -n dev.vidda.cecfix/.CecFixService -a dev.vidda.cecfix.ACTION_CONFIG \
-  --ei pre_delay_ms 2000 --ei toggle_off_ms 4000 --ez enabled true
+  --ei pre_delay_ms 2000 --ei toggle_off_ms 4000 --ei soundbar_standby_ms 6000 \
+  --ez enabled true --ez cold_boot_cycle true
 ```
 
 ---
@@ -131,10 +145,7 @@ adb -s <projector-ip>:5555 shell am start-foreground-service \
 ## Compatibility
 
 - **Tested hardware:** Vidda C2 Ultra (`Hisense/VIDAA_TV/MT9653`, Android 11) + Samsung HW-T650 (HDMI ARC).
-- Likely compatible with other **Hisense / Vidda MT9653** projectors and TVs running Android 11 with `com.jamdeo.tv.service` and the MediaTek `MI_CEC` kernel driver.
-
-### Note on Cold Reboots
-After a full cold reboot (which Hisense triggers automatically every ~15 STR sleeps or after power loss), Android + `TVServices` boot takes ~30–35 seconds, which may exceed some soundbars' initial ARC handshake window. If sound does not come on after a cold reboot, simply power-cycle the soundbar with its remote — `Vidda CEC Fix` will detect the `MI_CEC` storm within 2 seconds and automatically reset HDMI CEC for you without opening projector settings.
+- Likely compatible with other **Hisense / Vidda MT9653** projectors and TVs running Android 11 with `com.jamdeo.tv.service` and the MediaTek `MI_CEC` kernel driver (`/dev/mik!cec`).
 
 ---
 
@@ -143,14 +154,17 @@ After a full cold reboot (which Hisense triggers automatically every ~15 STR sle
 ```text
 .
 ├── AndroidManifest.xml
-├── build.sh                                         # Zero-Gradle APK build script
+├── build.sh                                         # Zero-Gradle / zero-NDK APK build script
 ├── install.sh                                       # One-command ADB installer & setup
+├── jni/
+│   └── mikcec.c                                     # Freestanding ARM64 JNI bridge to /dev/mik!cec
 ├── res/
 │   ├── values/strings.xml
 │   └── xml/accessibility_service_config.xml         # Zero-event persistence service config
 └── src/dev/vidda/cecfix/
     ├── HisenseTvBridge.java                         # Binder IPC to com.jamdeo.tv.service + /proc/interrupts
-    ├── CecFixService.java                           # Foreground MI_CEC storm monitor & CEC reset logic
+    ├── MikCecNative.java                            # JNI wrapper for direct HDMI-CEC Standby/Wake frames
+    ├── CecFixService.java                           # Foreground MI_CEC storm monitor & cold-boot recovery
     ├── CecFixAccessibilityService.java              # Keeps :daemon alive across STR sleep & cold boot
     ├── BootReceiver.java                            # ADB/boot intent forwarding
     └── MainActivity.java                            # TV D-pad UI & live log viewer
