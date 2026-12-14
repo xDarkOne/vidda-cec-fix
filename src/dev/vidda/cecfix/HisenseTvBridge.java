@@ -195,6 +195,34 @@ public class HisenseTvBridge {
         return -1;
     }
 
+    /**
+     * Returns Hisense SPDIF/ARC output mode (0=Auto, 1=PCM, 2=Off, 4=PassThrough), or -1 on error.
+     */
+    public int getSpdifOutMode() {
+        try {
+            Object am = getJamdeoAudioManager();
+            Object mode = am.getClass().getMethod("getSpdifOutMode").invoke(am);
+            if (mode instanceof Number) {
+                return ((Number) mode).intValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    /**
+     * Re-applies Hisense SPDIF/ARC output mode so hstvos re-reads ARC Short Audio Descriptors
+     * (Dolby Digital / DTS) into EDID after a CEC OFF->ON reset.
+     */
+    public boolean setSpdifOutMode(int mode) {
+        try {
+            Object res = callAudioInt("setSpdifOutMode", mode);
+            return Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static long readMiCecIrqCount() {
         BufferedReader br = null;
         try {

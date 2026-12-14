@@ -28,7 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class CecFixService extends Service {
-    public static final String VERSION = "2.3";
+    public static final String VERSION = "2.4";
 
     public static final String ACTION_START = "dev.vidda.cecfix.ACTION_START";
     public static final String ACTION_STATUS = "dev.vidda.cecfix.ACTION_STATUS";
@@ -61,6 +61,7 @@ public class CecFixService extends Service {
     private static final int STR_WAKE_CHECK_DELAY_MS = 16000;
     private static final long FALLBACK_RETRY_MIN_INTERVAL_MS = 120000L;
     private static final int AUDIO_OUT_ARC = 2;
+    private static final int SPDIF_MODE_PASSTHROUGH = 4;
 
     private HisenseTvBridge tvBridge;
     private ExecutorService worker;
@@ -589,6 +590,14 @@ public class CecFixService extends Service {
                 int pollStatus = MikCecNative.poll(MikCecNative.LA_AUDIO_SYSTEM);
                 if (MikCecNative.isDeviceAck(pollStatus)) {
                     needFallback = true;
+                }
+            }
+
+            if (!needFallback) {
+                int spdifMode = tvBridge.getSpdifOutMode();
+                if (spdifMode == SPDIF_MODE_PASSTHROUGH) {
+                    boolean restored = tvBridge.setSpdifOutMode(SPDIF_MODE_PASSTHROUGH);
+                    log("FIX[" + reason + "]: re-applied spdifMode=4 (PassThrough) to restore ARC SAD => " + restored);
                 }
             }
         } catch (Throwable t) {
