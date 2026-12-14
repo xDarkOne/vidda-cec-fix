@@ -28,7 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class CecFixService extends Service {
-    public static final String VERSION = "2.4";
+    public static final String VERSION = "2.5";
 
     public static final String ACTION_START = "dev.vidda.cecfix.ACTION_START";
     public static final String ACTION_STATUS = "dev.vidda.cecfix.ACTION_STATUS";
@@ -63,8 +63,11 @@ public class CecFixService extends Service {
     private static final int AUDIO_OUT_ARC = 2;
     private static final int SPDIF_MODE_PASSTHROUGH = 4;
 
+    private final Object cecLock = new Object();
+    private final Object logLock = new Object();
     private HisenseTvBridge tvBridge;
     private ExecutorService worker;
+    private ExecutorService logWorker;
     private Thread monitorThread;
     private volatile boolean running = false;
     private volatile boolean fixInProgress = false;
@@ -88,6 +91,7 @@ public class CecFixService extends Service {
         super.onCreate();
         tvBridge = new HisenseTvBridge(this);
         worker = Executors.newSingleThreadExecutor();
+        logWorker = Executors.newSingleThreadExecutor();
         registerReceiver(screenReceiver, new IntentFilter(Intent.ACTION_SCREEN_ON));
         startAsForeground();
         startStormMonitor();
@@ -474,60 +478,64 @@ public class CecFixService extends Service {
         }
     }
 
-    private synchronized void sendWakeAudioSystem(String reason) {
-        if (!MikCecNative.isAvailable()) {
-            log("SOUNDBAR_WAKE[" + reason + "]: libmikcec unavailable: " + MikCecNative.getLoadError());
-            return;
-        }
-        try {
-            int stSam = MikCecNative.sendMsg(
-                    MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_SYSTEM_AUDIO_MODE_REQUEST, 0x00, 0x00);
-            Thread.sleep(200);
-            int stPwrOn = MikCecNative.sendMsg(
-                    MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_USER_CONTROL_PRESSED, MikCecNative.UI_POWER_ON_FUNCTION);
-            Thread.sleep(100);
-            int stRel = MikCecNative.sendMsg(
-                    MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_USER_CONTROL_RELEASED);
-            log("SOUNDBAR_WAKE[" + reason + "]: CEC Wake sent (sam="
-                    + MikCecNative.formatStatus(stSam)
-                    + ", pwrOn=" + MikCecNative.formatStatus(stPwrOn)
-                    + ", rel=" + MikCecNative.formatStatus(stRel) + ")");
-        } catch (Throwable t) {
-            log("SOUNDBAR_WAKE[" + reason + "] ERROR: " + t);
+    private void sendWakeAudioSystem(String reason) {
+        synchronized (cecLock) {
+            if (!MikCecNative.isAvailable()) {
+                log("SOUNDBAR_WAKE[" + reason + "]: libmikcec unavailable: " + MikCecNative.getLoadError());
+                return;
+            }
+            try {
+                int stSam = MikCecNative.sendMsg(
+                        MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_SYSTEM_AUDIO_MODE_REQUEST, 0x00, 0x00);
+                Thread.sleep(200);
+                int stPwrOn = MikCecNative.sendMsg(
+                        MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_USER_CONTROL_PRESSED, MikCecNative.UI_POWER_ON_FUNCTION);
+                Thread.sleep(100);
+                int stRel = MikCecNative.sendMsg(
+                        MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_USER_CONTROL_RELEASED);
+                log("SOUNDBAR_WAKE[" + reason + "]: CEC Wake sent (sam="
+                        + MikCecNative.formatStatus(stSam)
+                        + ", pwrOn=" + MikCecNative.formatStatus(stPwrOn)
+                        + ", rel=" + MikCecNative.formatStatus(stRel) + ")");
+            } catch (Throwable t) {
+                log("SOUNDBAR_WAKE[" + reason + "] ERROR: " + t);
+            }
         }
     }
 
-    private synchronized void powerCycleSoundbar(String reason, boolean forceCecResetAfter) {
-        if (!MikCecNative.isAvailable()) {
-            log("SOUNDBAR_CYCLE[" + reason + "]: libmikcec unavailable: " + MikCecNative.getLoadError());
-            return;
-        }
-        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        PowerManager.WakeLock wl = null;
-        if (pm != null) {
-            wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vidda:cecfix_cycle");
-            wl.acquire(35000L);
-        }
-        fixInProgress = true;
-        try {
-            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-            int standbyMs = prefs.getInt(KEY_SOUNDBAR_STANDBY_MS, DEFAULT_SOUNDBAR_STANDBY_MS);
+    private void powerCycleSoundbar(String reason, boolean forceCecResetAfter) {
+        synchronized (cecLock) {
+            if (!MikCecNative.isAvailable()) {
+                log("SOUNDBAR_CYCLE[" + reason + "]: libmikcec unavailable: " + MikCecNative.getLoadError());
+                return;
+            }
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            PowerManager.WakeLock wl = null;
+            if (pm != null) {
+                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vidda:cecfix_cycle");
+                wl.acquire(35000L);
+            }
+            fixInProgress = true;
+            try {
+                SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                int standbyMs = prefs.getInt(KEY_SOUNDBAR_STANDBY_MS, DEFAULT_SOUNDBAR_STANDBY_MS);
 
-            int stStandby = MikCecNative.sendMsg(MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_STANDBY);
-            log("SOUNDBAR_CYCLE[" + reason + "]: CEC Standby(0x36) -> "
-                    + MikCecNative.formatStatus(stStandby) + ", sleeping " + standbyMs + "ms");
-            Thread.sleep(standbyMs);
+                int stStandby = MikCecNative.sendMsg(MikCecNative.LA_AUDIO_SYSTEM, MikCecNative.OP_STANDBY);
+                log("SOUNDBAR_CYCLE[" + reason + "]: CEC Standby(0x36) -> "
+                        + MikCecNative.formatStatus(stStandby) + ", sleeping " + standbyMs + "ms");
+                Thread.sleep(standbyMs);
 
-            sendWakeAudioSystem(reason);
-            log("SOUNDBAR_CYCLE[" + reason + "]: waiting for ARC handshake");
-        } catch (Throwable t) {
-            log("SOUNDBAR_CYCLE[" + reason + "] ERROR: " + t);
-        } finally {
-            fixInProgress = false;
-            if (wl != null && wl.isHeld()) {
-                try {
-                    wl.release();
-                } catch (Throwable ignored) {
+                sendWakeAudioSystem(reason);
+                log("SOUNDBAR_CYCLE[" + reason + "]: waiting for ARC handshake");
+            } catch (Throwable t) {
+                log("SOUNDBAR_CYCLE[" + reason + "] ERROR: " + t);
+            } finally {
+                fixInProgress = false;
+                if (wl != null && wl.isHeld()) {
+                    try {
+                        wl.release();
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         }
@@ -539,79 +547,81 @@ public class CecFixService extends Service {
     /**
      * Returns true if storm persisted after CEC reset and fallback soundbar power-cycle is recommended.
      */
-    private synchronized boolean performCecFix(String reason, int delayMs, boolean allowRetry) {
-        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        PowerManager.WakeLock wl = null;
-        if (pm != null) {
-            wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vidda:cecfix");
-            wl.acquire(30000L);
+    private boolean performCecFix(String reason, int delayMs, boolean allowRetry) {
+        synchronized (cecLock) {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            PowerManager.WakeLock wl = null;
+            if (pm != null) {
+                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vidda:cecfix");
+                wl.acquire(30000L);
+            }
+            fixInProgress = true;
+            boolean needFallback = false;
+            try {
+                if (delayMs > 0) {
+                    Thread.sleep(delayMs);
+                }
+                SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                int toggleOffMs = prefs.getInt(KEY_TOGGLE_OFF_MS, DEFAULT_TOGGLE_OFF_MS);
+
+                int mask = tvBridge.getCecEnableBitmask();
+                if (mask < 0) {
+                    log("FIX[" + reason + "]: failed to read CEC mask, aborting");
+                    return false;
+                }
+                if ((mask & HisenseTvBridge.CEC_INDEX_MASTER) == 0) {
+                    log("FIX[" + reason + "]: Master HDMI CEC is OFF (mask=" + mask + "), skipping");
+                    return false;
+                }
+
+                log("FIX[" + reason + "]: resetting HDMI CEC (mask=" + mask + ") -> OFF");
+                String offRes = tvBridge.setCecEnableInfo(HisenseTvBridge.CEC_INDEX_MASTER, 0);
+                log("FIX[" + reason + "]: CEC OFF result=" + offRes + ", sleeping " + toggleOffMs + "ms");
+
+                Thread.sleep(toggleOffMs);
+
+                String onRes = tvBridge.setCecEnableInfo(HisenseTvBridge.CEC_INDEX_MASTER, 1);
+                log("FIX[" + reason + "]: CEC ON result=" + onRes);
+
+                Thread.sleep(2000);
+                long irqAfter1 = HisenseTvBridge.readMiCecIrqCount();
+                Thread.sleep(1500);
+                long irqAfter2 = HisenseTvBridge.readMiCecIrqCount();
+                long deltaAfter = (irqAfter1 >= 0 && irqAfter2 >= 0) ? (irqAfter2 - irqAfter1) : -1;
+                String afterRaw = tvBridge.getCecEnableInfoRaw();
+                lastFixCompletedAtMs = System.currentTimeMillis();
+                log("FIX[" + reason + "]: DONE! cecAfter=" + afterRaw + " irqDeltaAfter=" + deltaAfter);
+
+                if (allowRetry && deltaAfter >= 2
+                        && MikCecNative.isAvailable()
+                        && prefs.getBoolean(KEY_COLD_BOOT_CYCLE, true)
+                        && (System.currentTimeMillis() - lastFallbackCycleAtMs) >= FALLBACK_RETRY_MIN_INTERVAL_MS) {
+                    int pollStatus = MikCecNative.poll(MikCecNative.LA_AUDIO_SYSTEM);
+                    if (MikCecNative.isDeviceAck(pollStatus)) {
+                        needFallback = true;
+                    }
+                }
+
+                if (!needFallback) {
+                    int spdifMode = tvBridge.getSpdifOutMode();
+                    if (spdifMode == SPDIF_MODE_PASSTHROUGH) {
+                        boolean restored = tvBridge.setSpdifOutMode(SPDIF_MODE_PASSTHROUGH);
+                        log("FIX[" + reason + "]: re-applied spdifMode=4 (PassThrough) to restore ARC SAD => " + restored);
+                    }
+                }
+            } catch (Throwable t) {
+                log("FIX[" + reason + "] ERROR: " + t);
+            } finally {
+                fixInProgress = false;
+                if (wl != null && wl.isHeld()) {
+                    try {
+                        wl.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            return needFallback;
         }
-        fixInProgress = true;
-        boolean needFallback = false;
-        try {
-            if (delayMs > 0) {
-                Thread.sleep(delayMs);
-            }
-            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-            int toggleOffMs = prefs.getInt(KEY_TOGGLE_OFF_MS, DEFAULT_TOGGLE_OFF_MS);
-
-            int mask = tvBridge.getCecEnableBitmask();
-            if (mask < 0) {
-                log("FIX[" + reason + "]: failed to read CEC mask, aborting");
-                return false;
-            }
-            if ((mask & HisenseTvBridge.CEC_INDEX_MASTER) == 0) {
-                log("FIX[" + reason + "]: Master HDMI CEC is OFF (mask=" + mask + "), skipping");
-                return false;
-            }
-
-            log("FIX[" + reason + "]: resetting HDMI CEC (mask=" + mask + ") -> OFF");
-            String offRes = tvBridge.setCecEnableInfo(HisenseTvBridge.CEC_INDEX_MASTER, 0);
-            log("FIX[" + reason + "]: CEC OFF result=" + offRes + ", sleeping " + toggleOffMs + "ms");
-
-            Thread.sleep(toggleOffMs);
-
-            String onRes = tvBridge.setCecEnableInfo(HisenseTvBridge.CEC_INDEX_MASTER, 1);
-            log("FIX[" + reason + "]: CEC ON result=" + onRes);
-
-            Thread.sleep(2000);
-            long irqAfter1 = HisenseTvBridge.readMiCecIrqCount();
-            Thread.sleep(1500);
-            long irqAfter2 = HisenseTvBridge.readMiCecIrqCount();
-            long deltaAfter = (irqAfter1 >= 0 && irqAfter2 >= 0) ? (irqAfter2 - irqAfter1) : -1;
-            String afterRaw = tvBridge.getCecEnableInfoRaw();
-            lastFixCompletedAtMs = System.currentTimeMillis();
-            log("FIX[" + reason + "]: DONE! cecAfter=" + afterRaw + " irqDeltaAfter=" + deltaAfter);
-
-            if (allowRetry && deltaAfter >= 2
-                    && MikCecNative.isAvailable()
-                    && prefs.getBoolean(KEY_COLD_BOOT_CYCLE, true)
-                    && (System.currentTimeMillis() - lastFallbackCycleAtMs) >= FALLBACK_RETRY_MIN_INTERVAL_MS) {
-                int pollStatus = MikCecNative.poll(MikCecNative.LA_AUDIO_SYSTEM);
-                if (MikCecNative.isDeviceAck(pollStatus)) {
-                    needFallback = true;
-                }
-            }
-
-            if (!needFallback) {
-                int spdifMode = tvBridge.getSpdifOutMode();
-                if (spdifMode == SPDIF_MODE_PASSTHROUGH) {
-                    boolean restored = tvBridge.setSpdifOutMode(SPDIF_MODE_PASSTHROUGH);
-                    log("FIX[" + reason + "]: re-applied spdifMode=4 (PassThrough) to restore ARC SAD => " + restored);
-                }
-            }
-        } catch (Throwable t) {
-            log("FIX[" + reason + "] ERROR: " + t);
-        } finally {
-            fixInProgress = false;
-            if (wl != null && wl.isHeld()) {
-                try {
-                    wl.release();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        return needFallback;
     }
 
     public static File getLogFile(Context context) {
@@ -622,33 +632,43 @@ public class CecFixService extends Service {
         return new File(dir, "status.log");
     }
 
-    public synchronized void log(String msg) {
-        String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
-        String line = ts + " | " + msg;
-        File f = getLogFile(this);
-        try {
-            List<String> lines = new ArrayList<>();
-            if (f.exists()) {
-                BufferedReader br = new BufferedReader(new FileReader(f));
-                String l;
-                while ((l = br.readLine()) != null) {
-                    lines.add(l);
+    public void log(String msg) {
+        final String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
+        final String line = ts + " | " + msg;
+        final Runnable writeTask = () -> {
+            synchronized (logLock) {
+                File f = getLogFile(this);
+                try {
+                    List<String> lines = new ArrayList<>();
+                    if (f.exists()) {
+                        BufferedReader br = new BufferedReader(new FileReader(f));
+                        String l;
+                        while ((l = br.readLine()) != null) {
+                            lines.add(l);
+                        }
+                        br.close();
+                    }
+                    lines.add(line);
+                    int start = Math.max(0, lines.size() - 200);
+                    FileWriter fw = new FileWriter(f, false);
+                    for (int i = start; i < lines.size(); i++) {
+                        fw.write(lines.get(i));
+                        fw.write('\n');
+                    }
+                    fw.close();
+                } catch (Throwable ignored) {
                 }
-                br.close();
             }
-            lines.add(line);
-            int start = Math.max(0, lines.size() - 200);
-            FileWriter fw = new FileWriter(f, false);
-            for (int i = start; i < lines.size(); i++) {
-                fw.write(lines.get(i));
-                fw.write('\n');
-            }
-            fw.close();
-        } catch (Throwable ignored) {
+            Intent upd = new Intent(ACTION_LOG_UPDATED);
+            upd.setPackage(getPackageName());
+            sendBroadcast(upd);
+        };
+        ExecutorService lw = logWorker;
+        if (lw != null && !lw.isShutdown()) {
+            lw.execute(writeTask);
+        } else {
+            writeTask.run();
         }
-        Intent upd = new Intent(ACTION_LOG_UPDATED);
-        upd.setPackage(getPackageName());
-        sendBroadcast(upd);
     }
 
     @Override
@@ -666,6 +686,9 @@ public class CecFixService extends Service {
         }
         if (worker != null) {
             worker.shutdownNow();
+        }
+        if (logWorker != null) {
+            logWorker.shutdown();
         }
         super.onDestroy();
     }
